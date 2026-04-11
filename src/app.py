@@ -5,14 +5,32 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 import os
 from pathlib import Path
+import secrets
+from typing import Optional
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class StudentProfileUpsert(BaseModel):
+    name: str
+    grade_level: str
+    semester: str
+    section: str
+    branch: str
+    medium: str
+    faculty_advisor: str
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -77,10 +95,98 @@ activities = {
     }
 }
 
+# In-memory users with explicit roles for RBAC
+users = {
+    "admin": {"password": "admin123", "role": "admin"},
+    "faculty1": {"password": "faculty123", "role": "faculty"},
+    "student1": {"password": "student123", "role": "student"}
+}
+
+# Simple token store for demo purposes
+active_tokens = {}
+
+
+# In-memory student profiles keyed by email
+students = {
+    "michael@mergington.edu": {
+        "email": "michael@mergington.edu",
+        "name": "Michael",
+        "grade_level": "10",
+        "semester": "2026-1",
+        "section": "A",
+        "branch": "Science",
+        "medium": "English",
+        "faculty_advisor": "faculty1"
+    },
+    "emma@mergington.edu": {
+        "email": "emma@mergington.edu",
+        "name": "Emma",
+        "grade_level": "11",
+        "semester": "2026-1",
+        "section": "B",
+        "branch": "Technology",
+        "medium": "English",
+        "faculty_advisor": "faculty1"
+    },
+    "john@mergington.edu": {
+        "email": "john@mergington.edu",
+        "name": "John",
+        "grade_level": "9",
+        "semester": "2026-1",
+        "section": "A",
+        "branch": "Arts",
+        "medium": "Spanish",
+        "faculty_advisor": "faculty1"
+    }
+}
+
+
+def _get_session_from_token(x_auth_token: str | None):
+    if not x_auth_token:
+        raise HTTPException(status_code=401, detail="Missing authentication token")
+
+    session = active_tokens.get(x_auth_token)
+    if not session:
+        raise HTTPException(status_code=401, detail="Invalid or expired authentication token")
+
+    return session
+
+
+def _authorize(x_auth_token: str | None, allowed_roles: set[str]):
+    session = _get_session_from_token(x_auth_token)
+    if session["role"] not in allowed_roles:
+        raise HTTPException(status_code=403, detail="Forbidden: insufficient permissions")
+    return session
+
 
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
+
+
+@app.post("/auth/login")
+def login(credentials: LoginRequest):
+    user = users.get(credentials.username)
+
+    if not user or user["password"] != credentials.password:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = secrets.token_urlsafe(24)
+    active_tokens[token] = {
+        "username": credentials.username,
+        "role": user["role"]
+    }
+    return {
+        "token": token,
+        "username": credentials.username,
+        "role": user["role"]
+    }
+
+
+@app.get("/auth/me")
+def me(x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")):
+    session = _get_session_from_token(x_auth_token)
+    return session
 
 
 @app.get("/activities")
@@ -88,9 +194,72 @@ def get_activities():
     return activities
 
 
+@app.get("/students")
+def search_students(
+    semester: Optional[str] = None,
+    section: Optional[str] = None,
+    branch: Optional[str] = None,
+    medium: Optional[str] = None,
+    faculty_advisor: Optional[str] = None
+):
+    results = list(students.values())
+
+    if semester:
+        results = [s for s in results if s["semester"].lower() == semester.lower()]
+    if section:
+        results = [s for s in results if s["section"].lower() == section.lower()]
+    if branch:
+        results = [s for s in results if s["branch"].lower() == branch.lower()]
+    if medium:
+        results = [s for s in results if s["medium"].lower() == medium.lower()]
+    if faculty_advisor:
+        results = [
+            s for s in results
+            if s["faculty_advisor"].lower() == faculty_advisor.lower()
+        ]
+
+    return {"items": results, "count": len(results)}
+
+
+@app.get("/students/{email}")
+def get_student_profile(email: str):
+    student = students.get(email)
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    return student
+
+
+@app.put("/students/{email}")
+def upsert_student_profile(
+    email: str,
+    payload: StudentProfileUpsert,
+    x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")
+):
+    _authorize(x_auth_token, {"admin", "faculty"})
+
+    students[email] = {
+        "email": email,
+        "name": payload.name,
+        "grade_level": payload.grade_level,
+        "semester": payload.semester,
+        "section": payload.section,
+        "branch": payload.branch,
+        "medium": payload.medium,
+        "faculty_advisor": payload.faculty_advisor
+    }
+
+    return students[email]
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")
+):
     """Sign up a student for an activity"""
+    _authorize(x_auth_token, {"admin", "faculty"})
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +280,14 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    x_auth_token: str | None = Header(default=None, alias="X-Auth-Token")
+):
     """Unregister a student from an activity"""
+    _authorize(x_auth_token, {"admin", "faculty"})
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
